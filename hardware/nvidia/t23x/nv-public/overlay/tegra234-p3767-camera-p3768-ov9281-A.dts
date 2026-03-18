@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: Jonathan Peclat
+
+/dts-v1/;
+/plugin/;
+
+// GPIO and clock definitions for Jetson Orin Nano devkit
+// Source: tegra234-p3767-0000-common.h + confirmed from IMX219-A overlay
+#define CAM0_RST    TEGRA234_MAIN_GPIO(H, 3)   // gpio-391, CAM0 reset
+#define CAM0_PWDN   TEGRA234_MAIN_GPIO(H, 6)   // gpio-394, CAM0 power down / OV9281 XSHUTDOWN
+#define CAM1_PWDN   TEGRA234_MAIN_GPIO(AC, 0)  // gpio-486, CAM1 power down (driven low, unused)
+#define CAM_I2C_MUX TEGRA234_AON_GPIO(CC, 3)   // gpio-331, I2C mux select (AON GPIO)
+
+#include <dt-bindings/tegra234-p3767-0000-common.h>
+#include <dt-bindings/clock/tegra234-clock.h>
+
+/ {
+	overlay-name = "Camera OV9281 on CAM0";
+	jetson-header-name = "Jetson 22pin CSI Connector";
+	compatible = JETSON_COMPATIBLE_P3768;
+
+	// OV9281 sensor connected on CSI port B / CAM0 (J20)
+	fragment@0 {
+		target-path = "/";
+		__overlay__ {
+			// VI (Video Input) - DMA engine that pulls frames into memory
+			tegra-capture-vi {
+				num-channels = <1>;
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+					vi_port0: port@0 {
+						reg = <0>;
+						ov9281_vi_in0: endpoint {
+							port-index = <1>;   // serial_b = CSI port 1 = CAM0
+							bus-width = <2>;    // 2 MIPI lanes
+							remote-endpoint = <&ov9281_csi_out0>;
+						};
+					};
+				};
+			};
+
+			// tegra-camera-platform - camera module registry used by libargus
+			tegra-camera-platform {
+				compatible = "nvidia, tegra-camera-platform";
+				modules {
+					module0 {
+						// badge format: <sensor>_<position>_<partnum>
+						badge = "ov9281_front_ov9281";
+						position = "front";
+						orientation = "1";
+						drivernode0 {
+							pcl_id = "v4l2_sensor";
+							// Must match the exact device tree path to the sensor node
+							sysfs-device-tree = "/sys/firmware/devicetree/base/bus@0/cam_i2cmux/i2c@0/ov9281_a@60";
+						};
+					};
+				};
+			};
+
+			bus@0 {
+				// NVCSI - reassembles MIPI packets, handles lane management
+				host1x@13e00000 {
+					nvcsi@15a00000 {
+						num-channels = <1>;
+						#address-cells = <1>;
+						#size-cells = <0>;
+						// channel@0 for CAM0
+						csi_chan0: channel@0 {
+							reg = <0>;
+							ports {
+								#address-cells = <1>;
+								#size-cells = <0>;
+								// port@0 = input from sensor
+								csi_chan0_port0: port@0 {
+									reg = <0>;
+									ov9281_csi_in0: endpoint@0 {
+										port-index = <1>;   // serial_b = CAM0
+										bus-width = <2>;    // 2 MIPI lanes
+										remote-endpoint = <&ov9281_out0>;
+									};
+								};
+								// port@1 = output to VI
+								csi_chan0_port1: port@1 {
+									reg = <1>;
+									ov9281_csi_out0: endpoint@1 {
+										remote-endpoint = <&ov9281_vi_in0>;
+									};
+								};
+							};
+						};
+					};
+				};
+
+				// cam_i2cmux - GPIO-controlled I2C mux (not a physical chip)
+				// Controlled by CAM_I2C_MUX (TEGRA234_AON_GPIO(CC, 3))
+				// i2c@0 = CAM0 (J20), i2c@1 = CAM1 (J21)
+				cam_i2cmux {
+					status = "okay";
+					compatible = "i2c-mux-gpio";
+					#address-cells = <1>;
+					#size-cells = <0>;
+					mux-gpios = <&gpio_aon CAM_I2C_MUX GPIO_ACTIVE_HIGH>;
+					i2c-parent = <&cam_i2c>;
+					// CAM0 I2C bus
+					i2c@0 {
+						status = "okay";
+						reg = <0>;
+						#address-cells = <1>;
+						#size-cells = <0>;
+
+						// OV9281 sensor node
+						// Address 0x60 = default SCCB_ID1 (0xC0 >> 1)
+						ov9281_cam0: ov9281_a@60 {
+							compatible = "ovti,ov9281";  // must match driver of_match table
+							reg = <0x60>;                // 7-bit I2C address
+							devnode = "video0";
+
+							// Physical sensor dimensions in mm
+							physical_w = "3.896";
+							physical_h = "2.453";
+							sensor_model = "ov9281";
+
+							// Use SENSOR_MODE_ID control for mode selection
+							use_sensor_mode_id = "true";
+
+							// XSHUTDOWN pin - active high to exit hardware standby
+							// CAM0_PWDN = TEGRA234_MAIN_GPIO(H, 6) = gpio-394
+							// Without this being driven high the sensor will not
+							// respond to any I2C communication
+							reset-gpios = <&gpio CAM0_PWDN GPIO_ACTIVE_HIGH>;
+
+							// Master clock - CAM0 uses extperiph1
+							clocks = <&bpmp TEGRA234_CLK_EXTPERIPH1>, <&bpmp TEGRA234_CLK_EXTPERIPH1>;
+							clock-names = "extperiph1", "pllp_grtba";
+							mclk = "extperiph1";
+
+							// ==== Capture mode 0: 1280x800 @ 60fps (10-bit) ====
+							mode0 {
+								// MCLK input frequency
+								mclk_khz = "24000";
+
+								// Number of MIPI CSI-2 data lanes
+								num_lanes = "2";
+
+								// Tegra CSI serial interface - serial_b = CAM0
+								tegra_sinterface = "serial_b";
+
+								// Lane polarity - copied from IMX219-A on same port
+								// Controls whether differential pairs are inverted
+								lane_polarity = "6";
+
+								// MIPI PHY mode
+								phy_mode = "DPHY";
+
+								// Continuous vs discontinuous clock lane
+								// OV9281 default init uses continuous clock
+								discontinuous_clk = "no";
+
+								// DPCM compression - not used
+								dpcm_enable = "false";
+
+								// MIPI settle time - 0 = auto calibrate
+								cil_settletime = "0";
+
+								// CSI bit depth per pixel on the MIPI bus
+								csi_pixel_bit_depth = "10";
+
+								// mode_type and pixel_phase for monochrome sensor
+								// TODO: verify correct values with tegracam framework
+								// Possible values: "bayer"/"yuv"/"bayer_wdr_pwl"
+								// For monochrome may need "bayer" with "rggb" as placeholder
+								// or check if framework supports "grey" directly
+								mode_type = "bayer";
+								pixel_phase = "rggb";
+
+								// Active pixel area
+								active_w = "1280";
+								active_h = "800";
+
+								// Readout orientation (0 = no rotation)
+								readout_orientation = "0";
+
+								// Horizontal timing size from HTS registers:
+								// 0x380C = 0x02, 0x380D = 0xD8
+								// HTS = (0x02 << 8) | 0xD8 = 0x02D8 = 728
+								line_length = "728";
+
+								// No binning/gain from sensor mode itself
+								inherent_gain = "1";
+
+								// Pixel clock derived from PLL1 calculation:
+								// XVCLK=24MHz, pre_div=2, multiplier=50
+								// VCO = 12 * 50 = 600MHz
+								// MIPI_div = 4 → PLL1 pix clk = 600/4 = 150MHz
+								pix_clk_hz = "150000000";
+
+								// ---- Gain control (fixed point, factor=16) ----
+								// real_gain = register_val / gain_factor
+								// OV9281 gain register range: 0x10 to 0xF8
+								// 0x10/16 = 1.0x (min), 0xF8/16 = 15.5x (max)
+								gain_factor = "16";
+								min_gain_val = "16";   // 1.0x
+								max_gain_val = "248";  // 15.5x
+								step_gain_val = "1";   // 0.0625x steps
+								default_gain = "16";   // 1.0x
+
+								// No HDR - single exposure sensor
+								min_hdr_ratio = "1";
+								max_hdr_ratio = "1";
+
+								// ---- Frame rate control (factor=1000000) ----
+								// real_fps = framerate_val / framerate_factor
+								framerate_factor = "1000000";
+								min_framerate = "2000000";    // 2 fps
+								max_framerate = "120000000";  // 120 fps (10-bit mode)
+								step_framerate = "1";
+								default_framerate = "60000000"; // 60 fps
+
+								// ---- Exposure control (factor=1000000, units=us) ----
+								// real_exposure_us = exposure_val / exposure_factor
+								exposure_factor = "1000000";
+								min_exp_time = "13";      // 13 us minimum
+								max_exp_time = "683709";  // ~0.68s maximum
+								step_exp_time = "1";      // 1 us steps
+								default_exp_time = "2495"; // ~2.5ms default
+
+								// OV9281 does not send embedded metadata rows
+								embedded_metadata_height = "0";
+							};
+
+							// CSI port binding - connects sensor output to NVCSI input
+							ports {
+								#address-cells = <1>;
+								#size-cells = <0>;
+								port@0 {
+									reg = <0>;
+									ov9281_out0: endpoint {
+										status = "okay";
+										port-index = <1>;   // serial_b = CAM0
+										bus-width = <2>;    // 2 MIPI lanes
+										remote-endpoint = <&ov9281_csi_in0>;
+									};
+								};
+							};
+						};
+					};
+					// Disable CAM1 side to avoid conflicts
+					i2c@1 {
+						ov9281_c@60 {
+							status = "disabled";
+						};
+					};
+				};
+
+				// GPIO hog - drives camera GPIOs to known state at boot
+				// Sensor is held in hardware standby (XSHUTDOWN low) until
+				// the driver calls power_on() which drives it high
+				gpio@2200000 {
+					camera-control-output-low {
+						gpio-hog;
+						output-low;
+						gpios = <CAM0_RST 0>;
+						label = "cam0-rst";
+					};
+				};
+				// AON GPIO controller for CAM0_PWDN and CAM1_PWDN
+				gpio@6000d000 {
+					camera-control-output-low {
+						gpio-hog;
+						output-low;
+						gpios = <CAM1_PWDN 0 CAM0_PWDN 0>;
+						label = "cam1-pwdn", "cam0-pwdn";
+					};
+				};
+			};
+		};
+	};
+};
